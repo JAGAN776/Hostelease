@@ -5,9 +5,11 @@ from fastapi.responses import FileResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import PyMongoError
 import os
 import json
 import csv
+import html
 import logging
 from pathlib import Path
 from pydantic import BaseModel, EmailStr, ConfigDict, field_validator
@@ -746,6 +748,41 @@ async def send_email(to_email: str, subject: str, html_content: str) -> bool:
 
     logger.info(f"[DEV FALLBACK EMAIL] Dispatched to {to_email} with subject: {subject}")
     return False
+
+
+async def send_admin_alert(title: str, message: str) -> None:
+    recipient = os.getenv("ADMIN_NOTIFICATION_EMAIL", "").strip()
+    if not recipient:
+        try:
+            admin = await db.users.find_one(
+                {"role": "admin"},
+                {"college_email": 1, "personal_email": 1}
+            )
+        except PyMongoError as exc:
+            logger.error("Could not resolve admin email alert recipient: %s", exc)
+            return
+        recipient = str(
+            (admin or {}).get("personal_email") or (admin or {}).get("college_email") or ""
+        ).strip()
+
+    if not recipient or "@" not in recipient:
+        logger.warning("Admin email alert skipped: configure ADMIN_NOTIFICATION_EMAIL or an admin email.")
+        return
+
+    safe_title = html.escape(title)
+    safe_message = html.escape(message)
+    content = f"""
+    <div style="font-family: Arial, sans-serif; max-width: 580px; margin: 0 auto; padding: 24px;">
+        <h2>HOSTELEASE Admin Alert</h2>
+        <h3>{safe_title}</h3>
+        <p style="white-space: pre-wrap;">{safe_message}</p>
+        <p style="color: #64748b;">This message contains no verification code or password.</p>
+    </div>
+    """
+    delivered = await send_email(recipient, f"HOSTELEASE Admin Alert: {title}", content)
+    if not delivered:
+        logger.warning("Admin email alert was not delivered; configure an SMTP or Resend provider.")
+
 
 def validate_file_upload(file: UploadFile) -> tuple[bool, str]:
     """Validate uploaded file size and type"""
@@ -1710,6 +1747,10 @@ async def toggle_admin_2fa(data: dict = Body(...), user: dict = Depends(get_curr
         "device": user.get("browser") or "Admin Panel",
         "timestamp": utc_now_iso()
     })
+    await send_admin_alert(
+        "Administrator two-factor setting changed",
+        f"Two-factor authentication was {'enabled' if enabled else 'disabled'}."
+    )
 
     return {
         "message": "2FA updated",
@@ -1949,6 +1990,10 @@ async def update_admin_recovery_email(data: dict = Body(...), user: dict = Depen
         {"$set": {"recovery_email": recovery_email}},
         upsert=True
     )
+    await send_admin_alert(
+        "Administrator recovery email changed",
+        "The recovery email setting for the admin account was updated."
+    )
 
     return {"message": "Recovery email updated"}
 
@@ -1961,6 +2006,10 @@ async def force_admin_password_reset(user: dict = Depends(get_current_user)):
     await db.users.update_one(
         {"_id": user["_id"]},
         {"$set": {"force_password_reset": True}}
+    )
+    await send_admin_alert(
+        "Administrator security setting changed",
+        f"A forced password reset was enabled for {user.get('username', 'the admin account')}."
     )
 
     return {"message": "Force password reset enabled"}
@@ -1987,6 +2036,10 @@ async def lock_admin_account(data: dict = Body(...), user: dict = Depends(get_cu
         "device": user.get("browser") or "Admin Panel",
         "timestamp": utc_now_iso()
     })
+    await send_admin_alert(
+        "Administrator account security changed",
+        f"The admin account was {'locked' if locked else 'unlocked'}."
+    )
 
     return {"message": "Account lock status updated", "locked": locked}
 
@@ -2858,6 +2911,12 @@ async def request_room_swap(data: dict = Body(...), user: dict = Depends(get_cur
     }
     
     await db.swap_requests.insert_one(swap_request)
+    await send_admin_alert(
+        "New bed swap request",
+        f"Student: {swap_request['student_name']} ({swap_request['student_id']})\n"
+        f"Current: {swap_request['current_hostel']}, room {swap_request['current_room']}\n"
+        f"Requested: {swap_request['target_hostel']}, room {swap_request['target_room']}"
+    )
     return {"status": "success", "message": "Swap request submitted to Admin for approval."}
 
 @api_router.post("/bookings/confirm-payment/{booking_id}")
@@ -2877,6 +2936,12 @@ async def confirm_booking_payment(booking_id: str, user: dict = Depends(get_curr
     await db.yearly_bookings.update_one(
         {"_id": ObjectId(booking_id)},
         {"$set": {"status": "half_paid"}}
+    )
+    await send_admin_alert(
+        "Hostel booking payment received",
+        f"Student: {user.get('student_name') or user.get('username')} "
+        f"({user.get('enrollment_number', 'N/A')})\n"
+        f"Booking: {booking_id}"
     )
     
     return {"status": "success", "message": "Payment verified. Your room is blocked!"}
@@ -3044,6 +3109,12 @@ async def create_hostel_booking(req: dict = Body(...), user: dict = Depends(get_
 
     result = await db.yearly_bookings.insert_one(booking_doc)
     booking_id = str(result.inserted_id)
+    await send_admin_alert(
+        "New hostel booking request",
+        f"Student: {booking_doc['student_name']} ({booking_doc['student_id']})\n"
+        f"Hostel: {hostel_name}, block {block}\n"
+        f"Status: pending payment"
+    )
 
     await db.roommate_profiles.update_one(
         {
@@ -3145,6 +3216,14 @@ async def submit_booking_payment(booking_id: str, data: dict = Body(...), user: 
     await db.yearly_bookings.update_one(
         {"_id": ObjectId(booking_id)},
         {"$set": {"status": "half_paid", "payment_confirmed_at": now_iso}}
+    )
+    await send_admin_alert(
+        "Hostel booking payment received",
+        f"Student: {booking.get('student_name') or user.get('student_name')} "
+        f"({user.get('enrollment_number', 'N/A')})\n"
+        f"Booking: {booking_id}\n"
+        f"Payment method: {payment_method}\n"
+        f"Amount: {payment.get('amount', 'N/A')}"
     )
 
     updated_booking = await db.yearly_bookings.find_one({"_id": ObjectId(booking_id)})
@@ -5678,6 +5757,12 @@ async def create_swap_request(data: dict = Body(...), user: dict = Depends(get_c
             "requested_at": utc_now_iso()
         }
         await db.bed_swap_requests.insert_one(swap_doc)
+        await send_admin_alert(
+            "New student bed swap request",
+            f"Student: {swap_doc['student_name']} ({swap_doc['student_id']})\n"
+            f"Swap requested with: {swap_doc['target_student_name']}\n"
+            f"Reason: {reason or 'Not provided'}"
+        )
         return {"message": "Student-to-student swap request submitted"}
 
     target_hostel = str(data.get("target_hostel", "")).strip()
@@ -5726,6 +5811,12 @@ async def create_swap_request(data: dict = Body(...), user: dict = Depends(get_c
         "requested_at": utc_now_iso()
     }
     await db.bed_swap_requests.insert_one(swap_doc)
+    await send_admin_alert(
+        "New available-bed request",
+        f"Student: {swap_doc['student_name']} ({swap_doc['student_id']})\n"
+        f"Requested: {target_hostel}, block {target_block}, room {target_room}, bed {target_bed or 'any'}\n"
+        f"Reason: {reason or 'Not provided'}"
+    )
     return {"message": "Available-bed swap request submitted"}
 
 @api_router.get("/admin/bed-management/swaps")
@@ -6076,6 +6167,15 @@ async def submit_complaint(
 
     result = await db.complaints.insert_one(complaint_dict)
     complaint_dict["_id"] = str(result.inserted_id)
+    await send_admin_alert(
+        f"New {complaint_dict['priority']} priority complaint",
+        f"Student: {complaint_dict['student_name']} ({complaint_dict['enrollment_number']})\n"
+        f"Complaint: {complaint_dict['complaint_code']}\n"
+        f"Category: {complaint_dict['category']}\n"
+        f"Location: {complaint_dict['hostel_name']}, block {complaint_dict['block']}, "
+        f"room {complaint_dict['room_number']}\n"
+        f"Description: {complaint_dict['description']}"
+    )
 
     return {
         "status": "success",
@@ -6514,6 +6614,14 @@ async def record_payment(payment: Payment, user: dict = Depends(get_current_user
     payment_dict["status"] = payment_dict.get("status", "Success")
 
     await db.payments.insert_one(payment_dict)
+    if user.get("role") == "student":
+        await send_admin_alert(
+            "Student payment recorded",
+            f"Student: {user.get('student_name') or user.get('username')} "
+            f"({user.get('enrollment_number', 'N/A')})\n"
+            f"Amount: {payment_dict.get('amount', 'N/A')}\n"
+            f"Status: {payment_dict.get('status', 'N/A')}"
+        )
     return {"message": "Payment recorded successfully"}
 
 
@@ -6721,6 +6829,13 @@ async def appeal_fine(payment_id: str, data: dict = Body(...), user: dict = Depe
     if res.matched_count == 0:
         raise HTTPException(404, "Fine not found")
 
+    await send_admin_alert(
+        "Student fine appeal submitted",
+        f"Student: {user.get('student_name') or user.get('username')} "
+        f"({user.get('enrollment_number', 'N/A')})\n"
+        f"Fine reference: {payment_id}\n"
+        f"Appeal: {appeal_text}"
+    )
     return {"status": "success"}
 
 
@@ -6912,6 +7027,14 @@ async def apply_gatepass(
     }
 
     result = await db.gatepasses.insert_one(gatepass_dict)
+    await send_admin_alert(
+        "New gatepass request",
+        f"Student: {gatepass_dict.get('student_name') or 'Student'} "
+        f"({gatepass_dict.get('enrollment_number') or 'N/A'})\n"
+        f"Destination: {destination}\n"
+        f"Dates: {leave_from} to {leave_to}\n"
+        f"Reason: {reason}"
+    )
 
     await create_targeted_notification(
         title="Gatepass Submitted",
@@ -7122,6 +7245,11 @@ async def submit_gatepass_explanation(
         "date": utc_now_iso(),
         "read_by": []
     })
+    await send_admin_alert(
+        "Overdue gatepass explanation submitted",
+        f"Student: {user.get('student_name', 'Student')} ({student_id})\n"
+        f"Explanation: {reason}"
+    )
 
     return {"message": "Explanation submitted successfully"}
 
@@ -7710,6 +7838,13 @@ async def verify_laundry_payment_manual(data: dict = Body(...), user: dict = Dep
             }
         }
     )
+    await send_admin_alert(
+        "Laundry payment verified",
+        f"Student: {payment.get('student_name') or user.get('student_name', 'Student')} "
+        f"({student_id})\n"
+        f"Reference: {reference_id}\n"
+        f"Amount: {payment.get('amount', 'N/A')}"
+    )
 
     await send_laundry_notification(
         student_id,
@@ -7803,7 +7938,14 @@ async def verify_payment(data: PaymentVerifyRequest, user: dict = Depends(get_cu
                 target_users=student_id,
                 notif_type="laundry"
             )
-            
+        await send_admin_alert(
+            "Laundry payment verified",
+            f"Student: {user.get('student_name') or user.get('username', 'Student')} "
+            f"({student_id})\n"
+            f"Payment reference: {data.razorpay_payment_id}\n"
+            f"Purpose: {data.purpose}\n"
+            f"Amount: {amount}"
+        )
         return {"message": "Payment verified successfully", "status": "success"}
     except razorpay.errors.SignatureVerificationError:
         logger.error("Razorpay signature verification failed")
@@ -8018,6 +8160,14 @@ async def book_laundry_machine(data: dict = Body(...), user: dict = Depends(get_
         "Laundry Booking Confirmed",
         f"{machine_code} booked successfully from {start_dt.strftime('%d-%m-%Y %I:%M %p')} to {end_dt.strftime('%I:%M %p')}."
     )
+    await send_admin_alert(
+        "Laundry machine booked",
+        f"Student: {user.get('student_name') or user.get('username', 'Student')} "
+        f"({student_id})\n"
+        f"Machine: {machine_code}\n"
+        f"Booking type: {booking_type}\n"
+        f"Amount: {amount}"
+    )
 
     return {
         "message": "Laundry machine booked successfully",
@@ -8219,6 +8369,13 @@ async def create_refund_request(data: dict = Body(...), user: dict = Depends(get
         raise HTTPException(status_code=400, detail="A refund request is already pending for this booking")
  
     await db.laundry_refund_requests.insert_one(refund_doc)
+    await send_admin_alert(
+        "Laundry refund request",
+        f"Student: {refund_doc['student_name']} ({refund_doc['student_id']})\n"
+        f"Machine: {refund_doc.get('machine_code') or 'N/A'}\n"
+        f"Amount: {refund_doc['amount']}\n"
+        f"Reason: {reason}"
+    )
     return {"message": "Refund request submitted successfully"}    
 
 @api_router.get("/admin/laundry/machines")
@@ -8509,6 +8666,13 @@ async def submit_laundry_complaint(
     }
 
     await db.laundry_complaints.insert_one(new_doc)
+    await send_admin_alert(
+        "New laundry service issue",
+        f"Student: {new_doc['student_name']} ({new_doc['enrollment_number']})\n"
+        f"Issue type: {issue_type}\n"
+        f"Machine: {cleaned_machine_code or 'N/A'}\n"
+        f"Description: {new_doc['description']}"
+    )
 
     if cleaned_machine_code:
         machine = await db.laundry_machines.find_one({"machine_code": cleaned_machine_code})
@@ -9350,6 +9514,12 @@ async def create_attendance_correction_request(
         "reviewed_by": None,
         "admin_note": None
     })
+    await send_admin_alert(
+        "Attendance correction request",
+        f"Student: {user.get('student_name') or user.get('username')} ({student_id})\n"
+        f"Date: {target_date}\n"
+        f"Reason: {reason}"
+    )
 
     return {"message": "Attendance correction request submitted successfully"}
 

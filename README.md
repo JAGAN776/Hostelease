@@ -201,6 +201,8 @@ Copy `backend/.env.example` to `backend/.env`, then set your MongoDB URI and a l
 
 The Excel seeder requires your own `backend/excel/HOSTELEASE_6_Hostel_Master_Database.xlsx` workbook and deletes existing student and room records in the selected database. Use it only with a fresh, dedicated database and your own data.
 
+Student verification codes are sent only to each student's registered email. New student requests, payment events, and administrator security changes can send alerts to the admin account's registered email. Configure Gmail SMTP or Resend credentials in your local `backend/.env` to enable delivery; student verification codes are never forwarded to the admin mailbox.
+
 Start backend server:
 ```bash
 uvicorn server:app --reload --port 8000
